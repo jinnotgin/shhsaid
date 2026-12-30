@@ -6,10 +6,16 @@ import {
   inject,
   onMounted,
   onUnmounted,
+  onUpdated,
   watch,
+  watchEffect,
   nextTick,
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import {
+  fitWaveformBarCount,
+  resampleWaveform,
+} from "@/features/transcription/lib/waveformLayout.js";
 import { saveAs } from "file-saver";
 import {
   Bot,
@@ -91,6 +97,13 @@ import SpeakerIdentificationOptions from "@/features/transcription/components/Sp
 import TranscriptionLanguageOptions from "@/features/transcription/components/TranscriptionLanguageOptions.vue";
 import ReprocessOptionsPopover from "@/features/transcription/components/ReprocessOptionsPopover.vue";
 import TranscriptFindBar from "@/features/transcription/components/TranscriptFindBar.vue";
+import { useTranscriptPlaybackHighlight } from "@/features/transcription/composables/useTranscriptPlaybackHighlight.js";
+import { findPlaybackCursor } from "@/features/transcription/lib/transcriptPlaybackCursor.js";
+import {
+  isRectInView,
+  needsCentring,
+  shouldFollowPlayback,
+} from "@/features/transcription/lib/transcriptAutoScroll.js";
 import {
   findMatches,
   splitByRanges,
@@ -187,6 +200,19 @@ const isAudioPlaying = ref(false);
 const playbackProgress = ref(0);
 const currentPlaybackTime = ref(0);
 const isSeekingWaveform = ref(false);
+const waveformTrackWidth = ref(0);
+/** @type {ResizeObserver | null} */
+let waveformResizeObserver = null;
+watch(waveformTrackRef, (track) => {
+  waveformResizeObserver?.disconnect();
+  waveformResizeObserver = null;
+  if (!track || typeof ResizeObserver === "undefined") return;
+  waveformResizeObserver = new ResizeObserver(([entry]) => {
+    waveformTrackWidth.value = Math.floor(entry.contentRect.width);
+  });
+  waveformResizeObserver.observe(track);
+});
+onUnmounted(() => waveformResizeObserver?.disconnect());
 const hoverPlaybackRatio = ref(null);
 const isSpeakerPanelOpen = ref(true);
 const isTranscriptCopied = ref(false);
@@ -446,9 +472,6 @@ const speakerIds = computed(() => store.speakerList);
 const fileDurationLabel = computed(() =>
   formatDuration(store.fileDuration || 0),
 );
-const currentPlaybackLabel = computed(
-  () => formatDuration(currentPlaybackTime.value || 0) || "0:00",
-);
 const totalPlaybackLabel = computed(() => {
   const audio = audioRef.value;
   return (
@@ -466,14 +489,34 @@ const playbackLabelMinWidth = computed(() => {
   const total = totalPlaybackLabel.value || "0:00";
   return `${total.length * 2 + 3}ch`;
 });
-const activeSegmentId = computed(() => {
-  const time = currentPlaybackTime.value;
-  const active = transcriptSegments.value.find(
-    (segment) =>
-      !segment.deleted && time >= segment.start && time <= segment.end,
-  );
-  return active?.id || null;
+/** Each line's words, built once per transcript change rather than per render. */
+const segmentWordsById = computed(
+  () =>
+    new Map(
+      transcriptSegments.value.map((segment) => [
+        segment.id,
+        segmentWords(segment),
+      ]),
+    ),
+);
+// Playback time is never read in the template: re-rendering this view on each
+// tick redrew every word of the transcript. The playing line and word, the
+// time label and the waveform fill are written straight to the DOM instead.
+const playbackHighlight = useTranscriptPlaybackHighlight({
+  time: currentPlaybackTime,
+  segments: computed(() =>
+    transcriptSegments.value.map((segment) => ({
+      id: segment.id,
+      start: segment.start,
+      end: segment.end,
+      deleted: segment.deleted,
+      words: segmentWordsById.value.get(segment.id),
+    })),
+  ),
+  getRow: (segmentId) => segmentRowRefs.get(segmentId),
 });
+const activeSegmentId = playbackHighlight.activeSegmentId;
+onUpdated(playbackHighlight.repaint);
 const speakerColorMap = computed(() => {
   const map = new Map();
   speakerIds.value.forEach((speakerId, index) => {
@@ -487,9 +530,15 @@ const speakerColorMap = computed(() => {
 });
 const canRemoveSpeaker = computed(() => speakerIds.value.length > 1);
 const waveformBars = computed(() => {
-  const samples = store.waveformSamples.length
+  const source = store.waveformSamples.length
     ? store.waveformSamples
     : fallbackWaveformSamples(DEFAULT_WAVEFORM_BAR_COUNT);
+  // Fit the bars to the track: at 1px + 2px gap, 260 bars need ~778px, and a
+  // narrower track would clip the tail of the recording.
+  const samples = resampleWaveform(
+    source,
+    fitWaveformBarCount(waveformTrackWidth.value, source.length),
+  );
   return samples.map((sample) => ({
     height: 8 + Math.round(sample * 38),
   }));
@@ -500,9 +549,29 @@ const waveformBars = computed(() => {
 // fill boundary and the line stay pixel-aligned regardless of bar count, gaps, or
 // track width — index-based per-bar coloring drifted from the line otherwise.
 const clampRatio = (value) => Math.min(1, Math.max(0, value ?? 0));
-const activeFillStyle = computed(() => ({
-  clipPath: `inset(0 ${(1 - clampRatio(playbackProgress.value)) * 100}% 0 0)`,
-}));
+const playbackTimeLabelRef = ref(/** @type {HTMLElement | null} */ (null));
+const playbackFillRef = ref(/** @type {HTMLElement | null} */ (null));
+watchEffect(
+  () => {
+    const label = playbackTimeLabelRef.value;
+    if (label)
+      label.textContent =
+        formatDuration(currentPlaybackTime.value || 0) || "0:00";
+  },
+  { flush: "post" },
+);
+watchEffect(
+  () => {
+    const ratio = clampRatio(playbackProgress.value);
+    const fill = playbackFillRef.value;
+    if (fill) fill.style.clipPath = `inset(0 ${(1 - ratio) * 100}% 0 0)`;
+    waveformTrackRef.value?.setAttribute(
+      "aria-valuenow",
+      String(Math.round(ratio * 100)),
+    );
+  },
+  { flush: "post" },
+);
 const previewFillStyle = computed(() => ({
   clipPath: `inset(0 ${(1 - clampRatio(hoverPlaybackRatio.value)) * 100}% 0 0)`,
 }));
@@ -592,10 +661,42 @@ watch(
   { immediate: true },
 );
 
-watch(activeSegmentId, async (segmentId) => {
-  if (!segmentId || !isAudioPlaying.value) return;
+/** A line the reader clicked to play: it stays where it is on screen. */
+let clickedSegmentId = /** @type {string | null} */ (null);
+
+/**
+ * Tests a line's on-screen position against the transcript's scroll view.
+ *
+ * @param {string} segmentId
+ * @param {(rect: DOMRect, viewport: { top: number, bottom: number }) => boolean} test
+ */
+function testSegmentRow(segmentId, test) {
+  const row = segmentRowRefs.get(segmentId);
+  if (!row?.isConnected) return false;
+  const viewport = row.closest("[data-reka-scroll-area-viewport]");
+  const bounds = viewport
+    ? viewport.getBoundingClientRect()
+    : { top: 0, bottom: window.innerHeight };
+  return test(row.getBoundingClientRect(), bounds);
+}
+
+// Playback follows line to line only while the playing line is on screen, and
+// only once the next line starts below the middle of the view. Seeking on the
+// waveform centres its line separately (scrollToPlaybackTime).
+watch(activeSegmentId, async (segmentId, previousId) => {
+  const skipId = clickedSegmentId;
+  clickedSegmentId = null;
+  if (!isAudioPlaying.value) return;
   // Don't scroll the line being edited out from under the cursor.
   if (editingSegmentId.value) return;
+  const follow = shouldFollowPlayback({
+    previousId,
+    nextId: segmentId,
+    skipId,
+    isInView: (id) => testSegmentRow(id, isRectInView),
+    needsCentring: (id) => testSegmentRow(id, needsCentring),
+  });
+  if (!follow) return;
   await scrollSegmentIntoView(segmentId);
 });
 
@@ -1557,6 +1658,8 @@ function handleSpeakerColorChange(speakerId, event) {
 async function playSegment(segment) {
   const audio = audioRef.value;
   if (!audio) return;
+  // The clicked line keeps its place; following picks up from the next one.
+  clickedSegmentId = segment.id === activeSegmentId.value ? null : segment.id;
   if (!(await seekAudioAbsolute(Math.max(0, segment.start || 0)))) return;
   audioSeekCoordinator.setPlaybackIntent(true);
   try {
@@ -1565,22 +1668,6 @@ async function playSegment(segment) {
     audioSeekCoordinator.setPlaybackIntent(false);
     isAudioPlaying.value = false;
   }
-  await scrollSegmentIntoView(segment.id);
-}
-
-function isSegmentActive(segment) {
-  if (segment.deleted) return false;
-  return (
-    currentPlaybackTime.value >= segment.start &&
-    currentPlaybackTime.value <= segment.end
-  );
-}
-
-function isWordActive(word) {
-  return (
-    currentPlaybackTime.value >= word.start &&
-    currentPlaybackTime.value <= word.end
-  );
 }
 
 function segmentWords(segment) {
@@ -1778,13 +1865,8 @@ function handleRestoreSegment(segment) {
 }
 
 async function scrollToPlaybackTime(time) {
-  const active = transcriptSegments.value.find(
-    (segment) =>
-      !segment.deleted && time >= segment.start && time <= segment.end,
-  );
-  if (active) {
-    await scrollSegmentIntoView(active.id);
-  }
+  const { segmentId } = findPlaybackCursor(transcriptSegments.value, time);
+  if (segmentId) await scrollSegmentIntoView(segmentId);
 }
 
 function speakerStyle(speakerId) {
@@ -2259,13 +2341,13 @@ onUnmounted(() => {
                     : [
                         'hover:rounded-md hover:bg-foreground/[0.04]',
                         store.audioUrl ? 'cursor-pointer' : '',
-                        isSegmentActive(seg)
-                          ? 'rounded-md bg-primary/10 opacity-100'
-                          : isFindActive &&
-                              transcriptSegments.length &&
-                              !matchesBySegment.has(seg.id)
-                            ? 'opacity-40 hover:opacity-100'
-                            : 'opacity-80 hover:opacity-100',
+                        // data-playing is set by the playback highlight.
+                        'data-[playing]:rounded-md data-[playing]:bg-primary/10 data-[playing]:opacity-100',
+                        isFindActive &&
+                        transcriptSegments.length &&
+                        !matchesBySegment.has(seg.id)
+                          ? 'opacity-40 hover:opacity-100'
+                          : 'opacity-80 hover:opacity-100',
                       ]
                 "
                 @click="
@@ -2426,18 +2508,13 @@ onUnmounted(() => {
                   class="max-w-full whitespace-normal break-words text-lg font-medium leading-8 text-foreground [overflow-wrap:anywhere] md:text-xl md:leading-9"
                 >
                   <template
-                    v-for="(word, wordIndex) in segmentWords(seg)"
+                    v-for="(word, wordIndex) in segmentWordsById.get(seg.id)"
                     :key="`${seg.id}-${wordIndex}`"
                   >
+                    <!-- Estimated timings are guesses, so those words never highlight. -->
                     <span
-                      class="mr-[0.08em] inline-block rounded px-0.5"
-                      :class="
-                        isWordActive(word)
-                          ? 'bg-primary text-primary-foreground'
-                          : isSegmentActive(seg)
-                            ? 'text-foreground'
-                            : 'text-foreground/80'
-                      "
+                      class="mr-[0.08em] inline-block rounded px-0.5 text-foreground/80 group-data-[playing]:text-foreground data-[playing]:bg-primary data-[playing]:text-primary-foreground!"
+                      :data-word-index="word.estimated ? undefined : wordIndex"
                     >
                       {{ word.text }} </span
                     ><wbr />
@@ -2536,7 +2613,6 @@ onUnmounted(() => {
                 ref="waveformTrackRef"
                 class="group relative flex h-12 min-w-0 flex-1 touch-none cursor-pointer items-center overflow-hidden"
                 role="slider"
-                :aria-valuenow="Math.round(playbackProgress * 100)"
                 aria-valuemin="0"
                 aria-valuemax="100"
                 aria-label="Playback position"
@@ -2572,8 +2648,8 @@ onUnmounted(() => {
                 </div>
                 <!-- Played fill, clipped to the current playback ratio. -->
                 <div
+                  ref="playbackFillRef"
                   class="pointer-events-none absolute inset-0 flex h-full w-full items-center gap-[2px]"
-                  :style="activeFillStyle"
                 >
                   <span
                     v-for="(bar, index) in waveformBars"
@@ -2592,7 +2668,7 @@ onUnmounted(() => {
                 class="shrink-0 whitespace-nowrap text-right font-mono text-xs text-muted-foreground"
                 :style="{ minWidth: playbackLabelMinWidth }"
               >
-                {{ currentPlaybackLabel }} /
+                <span ref="playbackTimeLabelRef" /> /
                 {{ totalPlaybackLabel || fileDurationLabel }}
               </span>
             </div>
