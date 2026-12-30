@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed } from "vue";
-import { Upload, FileAudio, X, FileVideo } from "lucide-vue-next";
+import { Upload, FileAudio, X, FileVideo, VolumeX } from "lucide-vue-next";
 import { Button } from "@/components/ui/button";
 import { useMediaQuery } from "@/lib/useMediaQuery.js";
 
@@ -28,6 +28,8 @@ const ACCEPTED_EXTENSIONS =
 const props = defineProps({
   file: { type: [Object, null], default: null },
   isProcessing: { type: Boolean, default: false },
+  /** The last picked file, if it was turned away for having no audio. */
+  noAudioFile: { type: [Object, null], default: null },
 });
 
 const emit = defineEmits(["fileSelected", "clear"]);
@@ -116,24 +118,49 @@ function openFilePicker() {
       :class="
         isDragOver
           ? 'border-primary bg-primary/10 text-foreground'
-          : 'border-muted-foreground/25 bg-card text-foreground hover:border-muted-foreground/50'
+          : noAudioFile
+            ? 'border-destructive/40 bg-card text-foreground hover:border-destructive/60'
+            : 'border-muted-foreground/25 bg-card text-foreground hover:border-muted-foreground/50'
       "
     >
-      <Upload
-        class="mb-3 h-9 w-9 text-muted-foreground/50"
-        :class="{ 'text-primary': isDragOver }"
-      />
-      <template v-if="isTouchScreen">
-        <p class="text-base font-semibold">Choose an audio or video file</p>
-        <p class="mt-1 text-sm text-muted-foreground">
-          Tap to browse. MP3, WAV, M4A, MP4, MOV, and more.
+      <!-- Turned away: the zone itself says why and stays the way forward. -->
+      <div
+        v-if="noAudioFile && !isDragOver"
+        role="alert"
+        class="flex max-w-full flex-col items-center"
+      >
+        <VolumeX class="mb-3 h-9 w-9 text-destructive" aria-hidden="true" />
+        <p class="text-base font-semibold">No audio track</p>
+        <p class="mt-1 max-w-full truncate text-sm text-muted-foreground">
+          {{ noAudioFile.name }}
         </p>
-      </template>
+        <p class="mt-3 text-sm text-foreground">
+          {{
+            isTouchScreen
+              ? "Tap to choose another file"
+              : "Drop another file, or click to browse"
+          }}
+        </p>
+      </div>
       <template v-else>
-        <p class="text-base font-semibold">Drop an audio or video file here</p>
-        <p class="mt-1 text-sm text-muted-foreground">
-          or click to browse. MP3, WAV, M4A, MP4, MOV, and more.
-        </p>
+        <Upload
+          class="mb-3 h-9 w-9 text-muted-foreground/50"
+          :class="{ 'text-primary': isDragOver }"
+        />
+        <template v-if="isTouchScreen">
+          <p class="text-base font-semibold">Choose an audio or video file</p>
+          <p class="mt-1 text-sm text-muted-foreground">
+            Tap to browse. MP3, WAV, M4A, MP4, MOV, and more.
+          </p>
+        </template>
+        <template v-else>
+          <p class="text-base font-semibold">
+            Drop an audio or video file here
+          </p>
+          <p class="mt-1 text-sm text-muted-foreground">
+            or click to browse. MP3, WAV, M4A, MP4, MOV, and more.
+          </p>
+        </template>
       </template>
     </div>
 

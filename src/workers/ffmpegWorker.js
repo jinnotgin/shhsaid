@@ -6,6 +6,7 @@
 import { FFmpeg, FFFSType } from "@ffmpeg/ffmpeg";
 import {
   createFfmpegLogTail,
+  parseInputProbeLog,
   runFfmpegStep,
 } from "@/features/transcription/lib/ffmpegRun.js";
 
@@ -47,13 +48,14 @@ async function openFile(file, durationHint) {
     );
   }
   mountedInputPath = `${INPUT_MOUNT}/${file.name}`;
+  const probe = await probeInput(mountedInputPath);
   const hintedDuration = Number(durationHint);
-  return {
-    duration:
-      Number.isFinite(hintedDuration) && hintedDuration > 0
-        ? hintedDuration
-        : await probeDuration(mountedInputPath),
-  };
+  const duration =
+    Number.isFinite(hintedDuration) && hintedDuration > 0
+      ? hintedDuration
+      : probe.duration;
+  if (!duration) throw new Error("Unable to determine media duration");
+  return { duration };
 }
 
 async function closeFile() {
@@ -66,32 +68,39 @@ async function closeFile() {
   mountedInputPath = null;
 }
 
-/** @param {string} inputPath */
-async function probeDuration(inputPath) {
-  const outputName = "duration.txt";
+/**
+ * List the input's streams with `ffmpeg -i`, failing fast, before any window
+ * is decoded, when FFmpeg cannot open the file or it has no audio track (for
+ * example a silent screen recording).
+ * @param {string} inputPath
+ */
+async function probeInput(inputPath) {
+  /** @type {string[]} */
+  const lines = [];
+  /** @param {{ message: string }} event */
+  const collect = ({ message }) => lines.push(String(message ?? ""));
+  ffmpeg.on("log", collect);
   try {
-    await runFfmpegStep("Duration probe", logTail, () =>
-      ffmpeg.ffprobe([
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        inputPath,
-        "-o",
-        outputName,
-      ]),
-    );
-    const output = await readOutput(outputName, "Duration probe", "utf8");
-    const duration = Number(String(output).trim());
-    if (!Number.isFinite(duration) || duration <= 0) {
-      throw new Error("Unable to determine media duration");
-    }
-    return duration;
+    // Exits non-zero by design: no output file is named.
+    await ffmpeg.exec(["-hide_banner", "-i", inputPath]);
   } finally {
-    await deleteFileIfPresent(outputName);
+    ffmpeg.off("log", collect);
   }
+  const probe = parseInputProbeLog(lines);
+  if (!probe.readable) {
+    const detail = lines
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(-3)
+      .join(" | ");
+    throw new Error(
+      `Input probe failed (FFmpeg could not open the file)${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  if (!probe.hasAudio) {
+    throw new Error("NO_AUDIO_TRACK: the file contains no audio stream");
+  }
+  return probe;
 }
 
 async function prepareWindow({ start, duration, windowIndex }) {

@@ -674,6 +674,14 @@ function logWindowDiagnostics(phase, window, startedAt, metrics = {}) {
 function classifyError(err) {
   const msg = err.message || String(err);
 
+  if (msg.includes("NO_AUDIO_TRACK")) {
+    return {
+      code: "NO_AUDIO_TRACK",
+      message:
+        "This file has no audio track, so there is nothing to transcribe. Choose a file with sound.",
+      recoverable: true,
+    };
+  }
   if (msg.includes("FFMPEG") || msg.includes("FFmpeg")) {
     return {
       code: "TRANSCODE_FAILED",

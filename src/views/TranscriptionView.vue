@@ -65,6 +65,8 @@ import { useTranscriptionAudioAssets } from "@/features/transcription/composable
 import { useLiveRecordingMp3Export } from "@/features/transcription/composables/useLiveRecordingMp3Export.js";
 import { generateRecordId } from "@/features/transcription/lib/transcriptHistoryRecords.js";
 import { isLiveTranscript } from "@/features/transcription/lib/transcriptSource.js";
+import { failureRecovery } from "@/features/transcription/lib/failureRecovery.js";
+import { checkAudioTrack } from "@/features/transcription/lib/audioTrackCheck.js";
 import { isChromeBrowser } from "@/features/transcription/lib/hardwareCapabilities.js";
 import { describeRuntime } from "@/features/transcription/lib/onDeviceInfo.js";
 import { APP_NAME } from "@/lib/config.js";
@@ -573,7 +575,21 @@ watch(
   { deep: true },
 );
 
-function handleFileSelected(file) {
+/** The last picked file, when it was turned away for having no audio. */
+const noAudioFile = ref(null);
+let fileSelectionToken = 0;
+
+async function handleFileSelected(file) {
+  const selectionToken = ++fileSelectionToken;
+  noAudioFile.value = null;
+  // A header read takes milliseconds, so a silent video is turned away
+  // before it reaches the model download.
+  const audioTrack = await checkAudioTrack(file);
+  if (selectionToken !== fileSelectionToken) return;
+  if (audioTrack === "missing") {
+    noAudioFile.value = file;
+    return;
+  }
   store.setFile(file);
   isLiveRecordingResult.value = false;
   hasReprocessedLiveRecording.value = false;
@@ -627,6 +643,7 @@ async function handleStartOver() {
 }
 
 function resetWorkingTranscriptState() {
+  noAudioFile.value = null;
   audioSeekCoordinator.cancelPendingSeek();
   activeTranscriptId.value = null;
   activeAudioManifest.value = null;
@@ -2533,6 +2550,7 @@ onUnmounted(() => {
                 <TranscriptionDropZone
                   :file="store.file"
                   :is-processing="store.isProcessing"
+                  :no-audio-file="noAudioFile"
                   @file-selected="handleFileSelected"
                   @clear="handleClearFile"
                 />
@@ -2859,24 +2877,35 @@ onUnmounted(() => {
               Transcription failed
             </p>
             <p class="mt-1.5 text-sm text-red-800">{{ store.error.message }}</p>
-            <div class="mt-4 max-w-xs">
-              <p class="mb-1.5 text-xs font-medium text-foreground">
-                Processing
-              </p>
-              <ExecutionEnvSelect
-                :model-value="store.executionEnv"
-                :effective-runtime="store.effectiveRuntime"
-                @update:model-value="store.setExecutionEnv($event)"
-              />
-            </div>
-            <div class="mt-4 flex items-center gap-2">
-              <Button size="sm" @click="handleRetryAfterError">
-                Try again
-              </Button>
-              <Button variant="outline" size="sm" @click="handleStartOver">
-                Cancel
+            <!-- No retry or processing choice can give a silent file sound. -->
+            <div
+              v-if="failureRecovery(store.error) === 'choose-file'"
+              class="mt-4"
+            >
+              <Button size="sm" @click="handleStartOver">
+                Choose another file
               </Button>
             </div>
+            <template v-else>
+              <div class="mt-4 max-w-xs">
+                <p class="mb-1.5 text-xs font-medium text-foreground">
+                  Processing
+                </p>
+                <ExecutionEnvSelect
+                  :model-value="store.executionEnv"
+                  :effective-runtime="store.effectiveRuntime"
+                  @update:model-value="store.setExecutionEnv($event)"
+                />
+              </div>
+              <div class="mt-4 flex items-center gap-2">
+                <Button size="sm" @click="handleRetryAfterError">
+                  Try again
+                </Button>
+                <Button variant="outline" size="sm" @click="handleStartOver">
+                  Cancel
+                </Button>
+              </div>
+            </template>
           </div>
           <AppFooter class="mt-auto" />
         </div>

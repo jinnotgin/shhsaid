@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   asrInit: vi.fn(),
   transcribeWindow: vi.fn(),
   getPartBlob: vi.fn(),
+  open: vi.fn(),
 }));
 
 vi.mock(
@@ -53,7 +54,7 @@ vi.mock("./useModelManager.js", () => ({
 
 vi.mock("./useAudioPreparation.js", () => ({
   useAudioPreparation: () => ({
-    open: vi.fn().mockResolvedValue({ duration: 620 }),
+    open: mocks.open,
     prepareWindow: vi.fn(async (window) => {
       mocks.prepared.push(window.index);
       mocks.readStarts.push(window.readStart);
@@ -223,6 +224,7 @@ describe("useTranscriptionPipeline uploaded media", () => {
     mocks.getPartBlob.mockResolvedValue(
       new Blob(["live"], { type: "audio/webm;codecs=opus" }),
     );
+    mocks.open.mockResolvedValue({ duration: 620 });
     mocks.checkCache.mockResolvedValue(undefined);
     mocks.ensureDiarizationModel.mockResolvedValue(undefined);
     mocks.diarizationInit.mockResolvedValue(undefined);
@@ -260,6 +262,24 @@ describe("useTranscriptionPipeline uploaded media", () => {
       speech: [{ start: 0.2, end: 0.8 }],
     });
     expect(store.processPhase).toBe("complete");
+  });
+
+  it("explains that a file without an audio track cannot be transcribed", async () => {
+    mocks.open.mockRejectedValueOnce(
+      new Error("NO_AUDIO_TRACK: the file contains no audio stream"),
+    );
+    const store = makeStore();
+
+    await useTranscriptionPipeline(store).start();
+
+    expect(store.processPhase).toBe("error");
+    expect(store.error).toEqual({
+      code: "NO_AUDIO_TRACK",
+      message:
+        "This file has no audio track, so there is nothing to transcribe. Choose a file with sound.",
+      recoverable: true,
+    });
+    expect(mocks.transcribeWindow).not.toHaveBeenCalled();
   });
 
   it("uses Parakeet for English", async () => {
