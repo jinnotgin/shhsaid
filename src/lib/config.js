@@ -1,2 +1,2 @@
 export const APP_NAME = "shhsaid";
-export const APP_VERSION = __APP_VERSION__;
+export const BUILD_REVISION = __BUILD_REVISION__;

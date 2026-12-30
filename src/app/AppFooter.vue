@@ -1,7 +1,5 @@
 <script setup>
-import { APP_VERSION } from "@/lib/config.js";
-import { formatVersion } from "@/lib/utils.js";
-import AppChangelog from "./AppChangelog.vue";
+import { BUILD_REVISION } from "@/lib/config.js";
 </script>
 
 <!-- Sits at the end of a view's scroll content rather than pinned to the
@@ -20,6 +18,13 @@ import AppChangelog from "./AppChangelog.vue";
         >Jin</a
       >
     </span>
-    <AppChangelog :version="formatVersion(APP_VERSION)" />
+    <a
+      href="https://github.com/jinnotgin/shhsaid"
+      target="_blank"
+      rel="noopener noreferrer"
+      title="View shhsaid on GitHub"
+      class="rounded-sm font-mono underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >{{ BUILD_REVISION || "GitHub" }}</a
+    >
   </footer>
 </template>

@@ -2,9 +2,22 @@ import path from "node:path";
 import vue from "@vitejs/plugin-vue";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, loadEnv } from "vite";
-import pkg from "./package.json" with { type: "json" };
+import { execFileSync } from "node:child_process";
 import { siteUrlMeta } from "./scripts/siteUrlMeta.js";
 import { dropOrtWasm } from "./scripts/dropOrtWasm.js";
+
+function buildRevision() {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    // Source archives may have no Git metadata.
+    return "";
+  }
+}
 
 export default defineConfig(({ mode }) => ({
   plugins: [
@@ -15,9 +28,8 @@ export default defineConfig(({ mode }) => ({
     // Drop ONNX Runtime's 24-28 MB WASM files; they load from jsDelivr at runtime.
     dropOrtWasm(),
   ],
-  // Shown as the app version in the UI.
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version),
+    __BUILD_REVISION__: JSON.stringify(buildRevision()),
   },
   resolve: {
     alias: {
