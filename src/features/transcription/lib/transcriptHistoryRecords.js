@@ -166,6 +166,7 @@ export function buildSummary(entry) {
  *   speakerNames?: Record<string, string>,
  *   speakerColors?: Record<string, string>,
  *   addedSpeakerIds?: string[],
+ *   hasManualEdits?: boolean,
  *   waveformSamples?: number[],
  * }} entry
  * @returns {TranscriptPayload}
@@ -190,6 +191,7 @@ export function buildPayload(entry) {
     addedSpeakerIds: Array.isArray(entry.addedSpeakerIds)
       ? [...entry.addedSpeakerIds]
       : [],
+    hasManualEdits: Boolean(entry.hasManualEdits),
     waveformSamples: normalizeWaveformSamples(entry.waveformSamples),
   };
 }

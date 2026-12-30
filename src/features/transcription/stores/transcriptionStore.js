@@ -89,6 +89,15 @@ export const useTranscriptionStore = defineStore("transcription", {
     /** Manually-added speaker ids that may not be referenced by any segment yet. */
     /** @type {string[]} */
     addedSpeakerIds: [],
+    /** Lines were edited or deleted by hand; a reprocess would replace them. */
+    hasManualEdits: false,
+    /**
+     * Lines deleted while this transcript is open. They are already gone
+     * from `segments` (and the saved record) but stay on screen, struck
+     * through, so the delete can be undone until the user leaves.
+     * @type {TranscriptSegment[]}
+     */
+    deletedSegments: [],
 
     // --- Error ---
     /** @type {{ code: string, message: string, recoverable: boolean } | null} */
@@ -134,6 +143,30 @@ export const useTranscriptionStore = defineStore("transcription", {
     },
 
     /**
+     * Kept and struck-through lines together, in time order, each flagged
+     * with `deleted`.
+     * @returns {Array<TranscriptSegment & { deleted: boolean }>}
+     */
+    segmentsWithDeleted(state) {
+      const kept = state.segments.map((segment) => ({
+        ...segment,
+        deleted: false,
+      }));
+      if (!state.deletedSegments.length) return kept;
+      const merged = [...kept];
+      for (const segment of state.deletedSegments) {
+        const at = merged.findIndex(
+          (existing) => existing.start > segment.start,
+        );
+        merged.splice(at === -1 ? merged.length : at, 0, {
+          ...segment,
+          deleted: true,
+        });
+      }
+      return merged;
+    },
+
+    /**
      * Canonical list of speaker ids (from segments + manually added),
      * preserving insertion order.
      * @returns {string[]}
@@ -173,7 +206,9 @@ export const useTranscriptionStore = defineStore("transcription", {
       this.speakerNames = {};
       this.speakerColors = {};
       this.addedSpeakerIds = [];
+      this.hasManualEdits = false;
       this.processPhase = "idle";
+      this.deletedSegments = [];
       this.waveformSamples = [];
     },
 
@@ -191,6 +226,8 @@ export const useTranscriptionStore = defineStore("transcription", {
       this.speakerNames = {};
       this.speakerColors = {};
       this.addedSpeakerIds = [];
+      this.hasManualEdits = false;
+      this.deletedSegments = [];
       this.clearLiveState();
       this.clearProcessingState();
     },
@@ -287,6 +324,73 @@ export const useTranscriptionStore = defineStore("transcription", {
           (id) => id !== speakerId,
         );
       }
+    },
+
+    /**
+     * Replace a line's text. Its word timings no longer match the new words,
+     * so they are dropped and the line shows like a cloud line: highlighted as
+     * a whole during playback, with no word-by-word highlight.
+     * @param {string} segmentId
+     * @param {string} text
+     * @returns {boolean} whether the line changed
+     */
+    updateSegmentText(segmentId, text) {
+      const nextText = `${text ?? ""}`.trim();
+      if (!nextText) return false;
+      const index = this.segments.findIndex(
+        (segment) => segment.id === segmentId,
+      );
+      if (index === -1) return false;
+      const segment = this.segments[index];
+      if (`${segment.text ?? ""}`.trim() === nextText) return false;
+      const { words: _words, ...rest } = segment;
+      const segments = [...this.segments];
+      segments[index] = { ...rest, text: nextText };
+      this.segments = segments;
+      this.hasManualEdits = true;
+      return true;
+    },
+
+    /**
+     * Remove a line from the transcript (the audio is left as it is). It
+     * stays in `deletedSegments` so it can be shown struck through and
+     * restored.
+     * @param {string} segmentId
+     * @returns {boolean} whether a line was deleted
+     */
+    deleteSegment(segmentId) {
+      const segment = this.segments.find(
+        (existing) => existing.id === segmentId,
+      );
+      if (!segment) return false;
+      this.segments = this.segments.filter(
+        (existing) => existing.id !== segmentId,
+      );
+      this.deletedSegments = [...this.deletedSegments, segment];
+      this.hasManualEdits = true;
+      return true;
+    },
+
+    /**
+     * Put a deleted line back at its place in time.
+     * @param {string} segmentId
+     * @returns {boolean} whether a line was restored
+     */
+    restoreSegment(segmentId) {
+      const segment = this.deletedSegments.find(
+        (existing) => existing.id === segmentId,
+      );
+      if (!segment) return false;
+      this.deletedSegments = this.deletedSegments.filter(
+        (existing) => existing.id !== segmentId,
+      );
+      const at = this.segments.findIndex(
+        (existing) => existing.start > segment.start,
+      );
+      const segments = [...this.segments];
+      segments.splice(at === -1 ? segments.length : at, 0, segment);
+      this.segments = segments;
+      return true;
     },
 
     /** @param {ExecutionEnv} env */

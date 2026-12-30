@@ -59,6 +59,7 @@ export function useTranscriptionHistory() {
    *   speakerNames?: Record<string, string>,
    *   speakerColors?: Record<string, string>,
    *   addedSpeakerIds?: string[],
+   *   hasManualEdits?: boolean,
    *   waveformSamples?: number[],
    *   language?: import('@/features/transcription/lib/engineSelection').TranscriptionLanguage,
    *   speakerOptions?: import('@/features/transcription/lib/engineSelection').SpeakerOptions,

@@ -26,6 +26,7 @@ import {
   MicOff,
   MoreHorizontal,
   PanelRight,
+  Pencil,
   Search,
   Square,
   Trash2,
@@ -151,6 +152,11 @@ const onDeviceInfoProps = computed(() => ({
 const audioRef = ref(null);
 const waveformTrackRef = ref(null);
 const segmentRowRefs = new Map();
+/** The transcript line open for editing, and its unsaved text. */
+const editingSegmentId = ref(/** @type {string | null} */ (null));
+const editingSegmentDraft = ref("");
+/** @type {HTMLTextAreaElement | null} */
+let segmentEditorElement = null;
 const isAudioPlaying = ref(false);
 const playbackProgress = ref(0);
 const currentPlaybackTime = ref(0);
@@ -248,8 +254,9 @@ const isStartSurface = computed(
 const isBrowsingHistory = computed(
   () => transcriptionRouteState.value.surface === "history",
 );
+// Lines deleted this visit stay in the list, struck through, until the user leaves.
 const transcriptSegments = computed(() =>
-  store.segments.map((segment) => ({
+  store.segmentsWithDeleted.map((segment) => ({
     ...segment,
     speakerLabel: segment.speaker
       ? (store.speakerNames[segment.speaker] ?? segment.speaker)
@@ -412,7 +419,8 @@ const playbackLabelMinWidth = computed(() => {
 const activeSegmentId = computed(() => {
   const time = currentPlaybackTime.value;
   const active = filteredSegments.value.find(
-    (segment) => time >= segment.start && time <= segment.end,
+    (segment) =>
+      !segment.deleted && time >= segment.start && time <= segment.end,
   );
   return active?.id || null;
 });
@@ -536,6 +544,8 @@ watch(
 
 watch(activeSegmentId, async (segmentId) => {
   if (!segmentId || !isAudioPlaying.value) return;
+  // Don't scroll the line being edited out from under the cursor.
+  if (editingSegmentId.value) return;
   await scrollSegmentIntoView(segmentId);
 });
 
@@ -761,6 +771,7 @@ async function persistTranscriptRecord(options = {}) {
         speakerNames: store.speakerNames,
         speakerColors: store.speakerColors,
         addedSpeakerIds: store.addedSpeakerIds,
+        hasManualEdits: store.hasManualEdits,
         waveformSamples: store.waveformSamples,
       },
       { finalizeAudio: options.finalizeAudio },
@@ -838,6 +849,7 @@ async function hydrateFromRecord(record) {
     store.speakerNames = record.speakerNames;
     store.speakerColors = record.speakerColors;
     store.addedSpeakerIds = record.addedSpeakerIds ?? [];
+    store.hasManualEdits = Boolean(record.hasManualEdits);
     store.waveformSamples = record.waveformSamples ?? [];
     store.processPhase = "complete";
     store.audioUrl = hasPlaybackAudio
@@ -1320,6 +1332,7 @@ async function playSegment(segment) {
 }
 
 function isSegmentActive(segment) {
+  if (segment.deleted) return false;
   return (
     currentPlaybackTime.value >= segment.start &&
     currentPlaybackTime.value <= segment.end
@@ -1340,6 +1353,8 @@ function segmentWords(segment) {
       text: normalizeDisplayedWord(word.text),
     }));
   }
+  // No word timings (edited lines drop theirs): spread the words across the
+  // line for layout, and flag them so none is highlighted.
   const words = splitTextIntoWords(segment.text);
   if (!words.length) return [];
   const duration = Math.max(0.01, segment.end - segment.start);
@@ -1348,6 +1363,7 @@ function segmentWords(segment) {
     text: word,
     start: segment.start + index * step,
     end: segment.start + (index + 1) * step,
+    estimated: true,
   }));
 }
 
@@ -1414,9 +1430,97 @@ async function scrollSegmentIntoView(segmentId) {
   });
 }
 
+/** Lines can be changed only on a finished transcript that is not being re-run. */
+const canEditLines = computed(
+  () =>
+    store.processPhase === "complete" &&
+    !store.isProcessing &&
+    !store.isListening &&
+    !isReprocessing.value,
+);
+// The last line can't be deleted: an empty transcript isn't saved and would
+// show the "no speech found" screen.
+const canDeleteLines = computed(
+  () => canEditLines.value && store.segments.length > 1,
+);
+
+// Drop an open edit when the user moves to another recording or a re-run starts.
+watch([activeTranscriptId, canEditLines], ([, canEdit], [previousId]) => {
+  if (!editingSegmentId.value) return;
+  if (!canEdit || activeTranscriptId.value !== previousId) cancelSegmentEdit();
+});
+
+function startSegmentEdit(segment) {
+  if (!canEditLines.value) return;
+  editingSegmentDraft.value = segment.text ?? "";
+  editingSegmentId.value = segment.id;
+}
+
+function cancelSegmentEdit() {
+  editingSegmentId.value = null;
+  editingSegmentDraft.value = "";
+}
+
+function commitSegmentEdit() {
+  const segmentId = editingSegmentId.value;
+  if (!segmentId) return;
+  const draft = editingSegmentDraft.value;
+  cancelSegmentEdit();
+  // Clearing a line keeps the old text; deleting is a separate action.
+  store.updateSegmentText(segmentId, draft);
+}
+
+function handleSegmentEditKeydown(event) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    cancelSegmentEdit();
+    return;
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    commitSegmentEdit();
+  }
+}
+
+function setSegmentEditorRef(element) {
+  segmentEditorElement = /** @type {HTMLTextAreaElement | null} */ (element);
+}
+
+// Size and focus the editor once it is in the page with its text: a ref
+// callback runs before v-model writes the value, so it would measure an
+// empty box and clip the text.
+watch(editingSegmentId, async (segmentId) => {
+  if (!segmentId) return;
+  await nextTick();
+  const textarea = segmentEditorElement;
+  if (!textarea || editingSegmentId.value !== segmentId) return;
+  fitSegmentEditor(textarea);
+  textarea.focus({ preventScroll: true });
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+});
+
+/** Grow the editor with its text so it reads like the line it replaces. */
+function fitSegmentEditor(textarea) {
+  if (!textarea) return;
+  textarea.style.height = "auto";
+  textarea.style.height = `${textarea.scrollHeight}px`;
+}
+
+function handleDeleteSegment(segment) {
+  if (!canDeleteLines.value) return;
+  if (editingSegmentId.value === segment.id) cancelSegmentEdit();
+  store.deleteSegment(segment.id);
+}
+
+function handleRestoreSegment(segment) {
+  if (!canEditLines.value) return;
+  store.restoreSegment(segment.id);
+}
+
 async function scrollToPlaybackTime(time) {
   const active = filteredSegments.value.find(
-    (segment) => time >= segment.start && time <= segment.end,
+    (segment) =>
+      !segment.deleted && time >= segment.start && time <= segment.end,
   );
   if (active) {
     await scrollSegmentIntoView(active.id);
@@ -1708,6 +1812,7 @@ onUnmounted(() => {
               v-if="showReprocessToolbarButton"
               v-bind="reprocessOptions"
               :open="isReprocessOptionsOpen"
+              :has-manual-edits="store.hasManualEdits"
               @update:open="setReprocessOptionsOpen"
               @update:language="
                 reprocessOptions.language =
@@ -1879,14 +1984,23 @@ onUnmounted(() => {
                 v-for="seg in filteredSegments"
                 :key="seg.id"
                 :ref="(element) => setSegmentRowRef(seg.id, element)"
-                class="group -mx-3 min-w-0 border-b border-border/70 px-3 py-5 last:border-b-0 hover:rounded-md hover:bg-foreground/[0.04]"
-                :class="[
-                  store.audioUrl ? 'cursor-pointer' : '',
-                  isSegmentActive(seg)
-                    ? 'rounded-md bg-primary/10 opacity-100'
-                    : 'opacity-80 hover:opacity-100',
-                ]"
-                @click="playSegment(seg)"
+                class="group -mx-3 min-w-0 border-b border-border/70 px-3 py-5 last:border-b-0"
+                :class="
+                  seg.deleted
+                    ? 'opacity-60'
+                    : [
+                        'hover:rounded-md hover:bg-foreground/[0.04]',
+                        store.audioUrl ? 'cursor-pointer' : '',
+                        isSegmentActive(seg)
+                          ? 'rounded-md bg-primary/10 opacity-100'
+                          : 'opacity-80 hover:opacity-100',
+                      ]
+                "
+                @click="
+                  !seg.deleted &&
+                  editingSegmentId !== seg.id &&
+                  playSegment(seg)
+                "
               >
                 <div
                   class="mb-2 flex items-center gap-3 font-mono text-[11px] font-semibold uppercase tracking-[0.1em]"
@@ -1894,7 +2008,14 @@ onUnmounted(() => {
                   <span class="text-muted-foreground">{{
                     formatDuration(seg.start)
                   }}</span>
-                  <DropdownMenu v-if="store.enableDiarization">
+                  <span
+                    v-if="store.enableDiarization && seg.deleted"
+                    class="inline-flex items-center rounded-full border px-2 py-0.5 normal-case"
+                    :style="speakerStyle(seg.speaker || 'Speaker 1')"
+                  >
+                    {{ seg.speakerLabel || "Unassigned" }}
+                  </span>
+                  <DropdownMenu v-else-if="store.enableDiarization">
                     <DropdownMenuTrigger asChild>
                       <button
                         type="button"
@@ -1926,8 +2047,87 @@ onUnmounted(() => {
                       </DropdownMenuItem>
                     </DropdownMenuContent>
                   </DropdownMenu>
+                  <Button
+                    v-if="seg.deleted && canEditLines"
+                    variant="outline"
+                    size="sm"
+                    class="ml-auto h-7 gap-1.5 px-2.5 font-sans text-xs font-medium normal-case tracking-normal"
+                    @click.stop="handleRestoreSegment(seg)"
+                  >
+                    <RotateCcw class="h-3.5 w-3.5" />
+                    Undo delete
+                  </Button>
+                  <div
+                    v-else-if="
+                      !seg.deleted &&
+                      canEditLines &&
+                      editingSegmentId !== seg.id
+                    "
+                    class="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                  >
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          class="h-7 w-7 text-muted-foreground hover:text-foreground"
+                          @click.stop="startSegmentEdit(seg)"
+                        >
+                          <Pencil class="h-3.5 w-3.5" />
+                          <span class="sr-only">Edit line</span>
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Edit line</TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          class="h-7 w-7 text-muted-foreground hover:text-destructive"
+                          :disabled="!canDeleteLines"
+                          @click.stop="handleDeleteSegment(seg)"
+                        >
+                          <Trash2 class="h-3.5 w-3.5" />
+                          <span class="sr-only">Delete line</span>
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>{{
+                        canDeleteLines
+                          ? "Delete line"
+                          : "A transcript needs at least one line"
+                      }}</TooltipContent>
+                    </Tooltip>
+                  </div>
+                </div>
+                <div
+                  v-if="editingSegmentId === seg.id"
+                  class="space-y-2"
+                  @click.stop
+                >
+                  <textarea
+                    :ref="setSegmentEditorRef"
+                    v-model="editingSegmentDraft"
+                    rows="1"
+                    aria-label="Edit transcript line"
+                    class="block w-full resize-none overflow-hidden rounded-md border border-input bg-background px-3 py-2 text-lg font-medium leading-8 text-foreground focus:outline-none focus:ring-2 focus:ring-ring md:text-xl md:leading-9"
+                    @input="fitSegmentEditor($event.target)"
+                    @keydown="handleSegmentEditKeydown"
+                    @blur="commitSegmentEdit"
+                  />
+                  <p class="text-xs text-muted-foreground">
+                    Enter to save · Shift+Enter for a new line · Esc to cancel.
+                    Word-by-word highlighting is turned off for edited lines.
+                  </p>
                 </div>
                 <p
+                  v-else-if="seg.deleted"
+                  class="max-w-full whitespace-normal break-words text-lg font-medium leading-8 text-muted-foreground line-through decoration-1 [overflow-wrap:anywhere] md:text-xl md:leading-9"
+                >
+                  <span class="sr-only">Deleted line: </span>{{ seg.text }}
+                </p>
+                <p
+                  v-else
                   class="max-w-full whitespace-normal break-words text-lg font-medium leading-8 text-foreground [overflow-wrap:anywhere] md:text-xl md:leading-9"
                 >
                   <template

@@ -138,4 +138,45 @@ describe("useTranscriptReprocess", () => {
 
     expect(pipeline.cancel).not.toHaveBeenCalled();
   });
+
+  it("clears the manual-edit flag when a reprocess replaces the transcript", async () => {
+    const store = { ...makeStore(), hasManualEdits: true };
+    const { pipeline, finish } = makePipeline(store);
+    const reprocess = useTranscriptReprocess({ store, pipeline });
+
+    const running = reprocess.run("record-a", manifest, {});
+    store.segments = [{ id: "new", text: "better", speaker: "SPEAKER_1" }];
+    finish("complete");
+    await running;
+
+    expect(store.hasManualEdits).toBe(false);
+  });
+
+  it("drops struck-through deleted lines when a reprocess replaces the transcript", async () => {
+    const store = {
+      ...makeStore(),
+      deletedSegments: [{ id: "gone", text: "x", speaker: null }],
+    };
+    const { pipeline, finish } = makePipeline(store);
+    const reprocess = useTranscriptReprocess({ store, pipeline });
+
+    const running = reprocess.run("record-a", manifest, {});
+    finish("complete");
+    await running;
+
+    expect(store.deletedSegments).toEqual([]);
+  });
+
+  it("keeps the manual-edit flag when the reprocess is cancelled", async () => {
+    const store = { ...makeStore(), hasManualEdits: true };
+    const { pipeline } = makePipeline(store);
+    const reprocess = useTranscriptReprocess({ store, pipeline });
+
+    const running = reprocess.run("record-a", manifest, {});
+    store.hasManualEdits = false;
+    reprocess.cancel();
+    await running;
+
+    expect(store.hasManualEdits).toBe(true);
+  });
 });

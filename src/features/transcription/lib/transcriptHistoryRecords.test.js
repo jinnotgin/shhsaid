@@ -171,5 +171,14 @@ describe("transcriptHistoryRecords", () => {
         buildPayload({ id: "legacy", segments: [segment()] }).waveformSamples,
       ).toEqual([]);
     });
+
+    it("records whether the transcript was edited by hand", () => {
+      expect(
+        buildPayload({ id: "edited", hasManualEdits: true }).hasManualEdits,
+      ).toBe(true);
+      expect(
+        buildPayload({ id: "legacy", segments: [segment()] }).hasManualEdits,
+      ).toBe(false);
+    });
   });
 });

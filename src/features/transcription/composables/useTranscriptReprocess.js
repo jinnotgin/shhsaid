@@ -35,6 +35,12 @@ export function useTranscriptReprocess({ store, pipeline }) {
       speakerNames: { ...store.speakerNames },
       speakerColors: { ...store.speakerColors },
       addedSpeakerIds: [...store.addedSpeakerIds],
+      ...("hasManualEdits" in store
+        ? { hasManualEdits: store.hasManualEdits }
+        : {}),
+      ...("deletedSegments" in store
+        ? { deletedSegments: [...store.deletedSegments] }
+        : {}),
     };
     isReprocessing.value = true;
 
@@ -50,7 +56,12 @@ export function useTranscriptReprocess({ store, pipeline }) {
     }
 
     if (runId !== runCount) return { status: "abandoned", error: null };
-    if (status === "complete") return { status, error: null };
+    if (status === "complete") {
+      // The new transcript replaced any hand edits.
+      if ("hasManualEdits" in store) store.hasManualEdits = false;
+      if ("deletedSegments" in store) store.deletedSegments = [];
+      return { status, error: null };
+    }
 
     const error = status === "failed" ? store.error : null;
     Object.assign(store, previous, { processPhase: "complete", error: null });

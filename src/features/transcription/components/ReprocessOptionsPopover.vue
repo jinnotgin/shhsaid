@@ -1,5 +1,5 @@
 <script setup>
-import { RefreshCw } from "lucide-vue-next";
+import { AlertTriangle, RefreshCw } from "lucide-vue-next";
 import { Button } from "@/components/ui/button";
 import {
   Popover,
@@ -11,6 +11,8 @@ import TranscriptionLanguageOptions from "@/features/transcription/components/Tr
 
 defineProps({
   open: { type: Boolean, default: false },
+  /** Lines were edited or deleted by hand; a re-run replaces them. */
+  hasManualEdits: { type: Boolean, default: false },
   language: { type: String, default: "en" },
   enableDiarization: { type: Boolean, default: true },
   speakerScale: { type: String, default: "group" },
@@ -42,6 +44,13 @@ const emit = defineEmits([
         <p class="text-sm font-medium">Reprocess recording</p>
         <p class="text-xs text-muted-foreground">
           Run this recording again for better accuracy.
+        </p>
+        <p
+          v-if="hasManualEdits"
+          class="mt-2 flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <AlertTriangle class="mt-px h-3.5 w-3.5 shrink-0" />
+          Your edits and deleted lines will be replaced by the new transcript.
         </p>
       </div>
       <div class="divide-y divide-border border-t border-border px-4">

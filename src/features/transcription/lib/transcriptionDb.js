@@ -51,6 +51,7 @@ export const LEGACY_TRANSCRIPTION_DB_NAME = "promptpal-transcription";
  *   speakerNames: Record<string, string>,
  *   speakerColors: Record<string, string>,
  *   addedSpeakerIds: string[],
+ *   hasManualEdits?: boolean,
  *   waveformSamples: number[],
  * }} TranscriptPayload
  *
