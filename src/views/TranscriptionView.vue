@@ -88,6 +88,11 @@ import ActiveRunDetails from "@/features/transcription/components/ActiveRunDetai
 import SpeakerIdentificationOptions from "@/features/transcription/components/SpeakerIdentificationOptions.vue";
 import TranscriptionLanguageOptions from "@/features/transcription/components/TranscriptionLanguageOptions.vue";
 import ReprocessOptionsPopover from "@/features/transcription/components/ReprocessOptionsPopover.vue";
+import TranscriptFindBar from "@/features/transcription/components/TranscriptFindBar.vue";
+import {
+  findMatches,
+  splitByRanges,
+} from "@/features/transcription/lib/transcriptFind.js";
 import {
   normalizeSpeakerOptions,
   normalizeTranscriptionLanguage,
@@ -129,11 +134,30 @@ const historySummaries = ref(
 );
 const isLoadingHistory = ref(false);
 const searchQuery = ref("");
+/**
+ * The query matching runs on: follows `searchQuery` after a short pause in
+ * typing, so long transcripts don't re-highlight and jump on every letter.
+ * Clearing the box applies at once.
+ */
+const findQuery = ref("");
+const FIND_DEBOUNCE_MS = 150;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let findQueryTimeoutId = null;
 /** Phones collapse transcript search to an icon until it is opened. */
 const isTranscriptSearchOpen = ref(false);
-const transcriptSearchInputRef = ref(
-  /** @type {HTMLInputElement | null} */ (null),
+const findBarRef = ref(
+  /** @type {InstanceType<typeof TranscriptFindBar> | null} */ (null),
 );
+const findMatchCase = ref(false);
+const findWholeWord = ref(false);
+const isReplaceOpen = ref(false);
+const replaceText = ref("");
+const currentMatchIndex = ref(-1);
+/**
+ * The last replace, kept so it can be undone in one step.
+ * @type {import('vue').Ref<{ transcriptId: string | null, replacedCount: number, lineCount: number, undo: any[] } | null>}
+ */
+const lastReplace = ref(null);
 const isOnDeviceInfoOpen = ref(false);
 const onDeviceInfoProps = computed(() => ({
   executionEnv: store.executionEnv,
@@ -263,15 +287,26 @@ const transcriptSegments = computed(() =>
       : null,
   })),
 );
-const filteredSegments = computed(() => {
-  const query = searchQuery.value.trim().toLowerCase();
-  if (!query) return transcriptSegments.value;
-  return transcriptSegments.value.filter((segment) =>
-    `${segment.speakerLabel || ""} ${segment.text}`
-      .toLowerCase()
-      .includes(query),
-  );
+// Find highlights matches in place (and dims other lines) instead of hiding
+// lines, so a replace can be read in context.
+const findMatchList = computed(() =>
+  findMatches(transcriptSegments.value, findQuery.value, {
+    matchCase: findMatchCase.value,
+    wholeWord: findWholeWord.value,
+  }),
+);
+/** segment id → its matches, each tagged with its index in `findMatchList`. */
+const matchesBySegment = computed(() => {
+  /** @type {Map<string, Array<{ start: number, end: number, index: number }>>} */
+  const bySegment = new Map();
+  findMatchList.value.forEach((match, index) => {
+    const ranges = bySegment.get(match.segmentId) ?? [];
+    ranges.push({ start: match.start, end: match.end, index });
+    bySegment.set(match.segmentId, ranges);
+  });
+  return bySegment;
 });
+const isFindActive = computed(() => findQuery.value.trim().length > 0);
 const showDropZone = computed(
   () =>
     isBrowsingHistory.value ||
@@ -418,7 +453,7 @@ const playbackLabelMinWidth = computed(() => {
 });
 const activeSegmentId = computed(() => {
   const time = currentPlaybackTime.value;
-  const active = filteredSegments.value.find(
+  const active = transcriptSegments.value.find(
     (segment) =>
       !segment.deleted && time >= segment.start && time <= segment.end,
   );
@@ -1153,7 +1188,11 @@ const showReprocessBanner = computed(
     !isReprocessBannerDismissed.value,
 );
 const showReprocessToolbarButton = computed(
-  () => showReprocessOffer.value && !showReprocessBanner.value,
+  // Replace mode needs the toolbar's room.
+  () =>
+    showReprocessOffer.value &&
+    !showReprocessBanner.value &&
+    !isReplaceOpen.value,
 );
 
 /** @param {boolean} open */
@@ -1179,13 +1218,161 @@ function handleMoreMenuCloseAutoFocus(event) {
 async function openTranscriptSearch() {
   isTranscriptSearchOpen.value = true;
   await nextTick();
-  transcriptSearchInputRef.value?.focus();
+  await findBarRef.value?.focusFind();
 }
 
 function closeTranscriptSearch() {
   isTranscriptSearchOpen.value = false;
+  isReplaceOpen.value = false;
   searchQuery.value = "";
 }
+
+async function openTranscriptReplace() {
+  if (!canEditLines.value) return;
+  isTranscriptSearchOpen.value = true;
+  await nextTick();
+  await findBarRef.value?.openReplace();
+}
+
+async function showCurrentMatch() {
+  const match = findMatchList.value[currentMatchIndex.value];
+  if (match) await scrollSegmentIntoView(match.segmentId);
+}
+
+function cancelPendingFindQuery() {
+  if (findQueryTimeoutId === null) return;
+  clearTimeout(findQueryTimeoutId);
+  findQueryTimeoutId = null;
+}
+
+watch(searchQuery, (query) => {
+  cancelPendingFindQuery();
+  if (!query.trim()) {
+    findQuery.value = query;
+    return;
+  }
+  findQueryTimeoutId = setTimeout(() => {
+    findQueryTimeoutId = null;
+    findQuery.value = searchQuery.value;
+  }, FIND_DEBOUNCE_MS);
+});
+
+/**
+ * Apply a query still waiting on the typing pause, so Enter or Replace acts
+ * on what is in the box. Returns true when the query changed (the search
+ * then restarts at its first match).
+ */
+function flushFindQuery() {
+  if (findQueryTimeoutId === null) return false;
+  cancelPendingFindQuery();
+  if (findQuery.value === searchQuery.value) return false;
+  findQuery.value = searchQuery.value;
+  return true;
+}
+
+// A new search starts at the first match.
+watch([findQuery, findMatchCase, findWholeWord], () => {
+  currentMatchIndex.value = findMatchList.value.length ? 0 : -1;
+  void showCurrentMatch();
+});
+
+// Keep the current match in range as replaces remove matches.
+watch(
+  () => findMatchList.value.length,
+  (count) => {
+    if (!count) currentMatchIndex.value = -1;
+    else if (currentMatchIndex.value < 0) currentMatchIndex.value = 0;
+    else if (currentMatchIndex.value >= count) currentMatchIndex.value = 0;
+  },
+);
+
+function goToMatch(step) {
+  if (flushFindQuery()) return;
+  const count = findMatchList.value.length;
+  if (!count) return;
+  currentMatchIndex.value = (currentMatchIndex.value + step + count) % count;
+  void showCurrentMatch();
+}
+
+/** @param {Array<import('@/features/transcription/lib/transcriptFind.js').TranscriptMatch>} matches */
+function applyReplace(matches) {
+  if (!canEditLines.value || !matches.length) return;
+  const result = store.replaceInSegments(matches, replaceText.value);
+  if (!result.replacedCount) {
+    toast?.({
+      description: "Nothing was replaced: a line can't be left empty.",
+    });
+    return;
+  }
+  lastReplace.value = { transcriptId: activeTranscriptId.value, ...result };
+  void nextTick(showCurrentMatch);
+}
+
+function handleReplaceCurrent() {
+  const index = flushFindQuery() ? 0 : currentMatchIndex.value;
+  const match = findMatchList.value[index];
+  if (match) applyReplace([match]);
+}
+
+function handleReplaceAll() {
+  flushFindQuery();
+  applyReplace(findMatchList.value);
+}
+
+const lastReplaceSummary = computed(() => {
+  const replace = lastReplace.value;
+  if (!replace) return "";
+  const matches = `${replace.replacedCount} ${replace.replacedCount === 1 ? "match" : "matches"}`;
+  return replace.lineCount > 1
+    ? `Replaced ${matches} in ${replace.lineCount} lines.`
+    : `Replaced ${matches}.`;
+});
+
+function handleUndoReplace() {
+  const replace = lastReplace.value;
+  lastReplace.value = null;
+  if (!replace || replace.transcriptId !== activeTranscriptId.value) return;
+  store.restoreReplacedSegments(replace.undo);
+}
+
+watch(activeTranscriptId, () => {
+  lastReplace.value = null;
+  isReplaceOpen.value = false;
+});
+
+// Match case and whole word are shown only in replace mode, so leaving it
+// turns them off: plain find never filters by an option you can't see.
+watch(isReplaceOpen, (open) => {
+  if (open) return;
+  findMatchCase.value = false;
+  findWholeWord.value = false;
+});
+
+/** ⌘/Ctrl+F opens find; ⌘⌥F or Ctrl+H opens replace, on an open transcript. */
+function handleFindShortcut(event) {
+  if (!showTranscriptResult.value || store.isListening) return;
+  const mod = event.metaKey || event.ctrlKey;
+  if (!mod) return;
+  // Physical keys: on a Mac, ⌥F reports `key` as "ƒ".
+  const key = event.code === "KeyF" ? "f" : event.code === "KeyH" ? "h" : "";
+  const wantsReplace =
+    (key === "f" && event.altKey) ||
+    (key === "h" && event.ctrlKey && !event.metaKey);
+  if (wantsReplace) {
+    if (!canEditLines.value) return;
+    event.preventDefault();
+    void openTranscriptReplace();
+  } else if (key === "f" && !event.altKey && !event.shiftKey) {
+    event.preventDefault();
+    void openTranscriptSearch();
+  }
+}
+
+onMounted(() => window.addEventListener("keydown", handleFindShortcut));
+onUnmounted(() => {
+  window.removeEventListener("keydown", handleFindShortcut);
+  cancelPendingFindQuery();
+});
 
 async function handleReprocess() {
   if (!activeAudioManifest.value || !activeTranscriptId.value) return;
@@ -1444,6 +1631,29 @@ const canDeleteLines = computed(
   () => canEditLines.value && store.segments.length > 1,
 );
 
+const findBarProps = computed(() => ({
+  query: searchQuery.value,
+  replacement: replaceText.value,
+  matchCase: findMatchCase.value,
+  wholeWord: findWholeWord.value,
+  replaceOpen: isReplaceOpen.value,
+  matchCount: findMatchList.value.length,
+  currentIndex: currentMatchIndex.value,
+  canReplace: canEditLines.value,
+}));
+const findBarListeners = {
+  "update:query": (value) => (searchQuery.value = value),
+  "update:replacement": (value) => (replaceText.value = value),
+  "update:matchCase": (value) => (findMatchCase.value = value),
+  "update:wholeWord": (value) => (findWholeWord.value = value),
+  "update:replaceOpen": (value) => (isReplaceOpen.value = value),
+  next: () => goToMatch(1),
+  previous: () => goToMatch(-1),
+  replace: handleReplaceCurrent,
+  replaceAll: handleReplaceAll,
+  close: closeTranscriptSearch,
+};
+
 // Drop an open edit when the user moves to another recording or a re-run starts.
 watch([activeTranscriptId, canEditLines], ([, canEdit], [previousId]) => {
   if (!editingSegmentId.value) return;
@@ -1518,7 +1728,7 @@ function handleRestoreSegment(segment) {
 }
 
 async function scrollToPlaybackTime(time) {
-  const active = filteredSegments.value.find(
+  const active = transcriptSegments.value.find(
     (segment) =>
       !segment.deleted && time >= segment.start && time <= segment.end,
   );
@@ -1742,34 +1952,18 @@ onUnmounted(() => {
       class="flex min-h-0 w-full max-w-full flex-1 flex-col overflow-hidden bg-muted text-foreground"
     >
       <header
-        class="relative flex min-h-14 shrink-0 items-center gap-2 border-b border-border bg-card px-3 py-2.5 sm:min-h-16 sm:flex-wrap sm:gap-3 sm:px-5 sm:py-3"
+        class="relative flex min-h-14 shrink-0 items-start gap-2 border-b border-border bg-card px-3 py-2.5 sm:min-h-16 sm:flex-wrap sm:gap-3 sm:px-5 sm:py-3"
       >
         <!-- Phones: search takes over the toolbar while it is open. -->
         <template
           v-if="isNarrowScreen && (isTranscriptSearchOpen || searchQuery)"
         >
-          <label class="relative min-w-0 flex-1">
-            <Search
-              class="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"
-            />
-            <input
-              ref="transcriptSearchInputRef"
-              v-model="searchQuery"
-              type="search"
-              class="h-9 w-full rounded-md border border-input bg-background pl-9 pr-3 text-base outline-none focus:border-primary"
-              placeholder="Search transcript"
-              @keydown.escape="closeTranscriptSearch"
-            />
-          </label>
-          <Button
-            variant="ghost"
-            size="icon"
-            class="h-9 w-9 shrink-0"
-            @click="closeTranscriptSearch"
-          >
-            <X class="h-4 w-4" />
-            <span class="sr-only">Close search</span>
-          </Button>
+          <TranscriptFindBar
+            ref="findBarRef"
+            v-bind="findBarProps"
+            compact
+            v-on="findBarListeners"
+          />
         </template>
 
         <template v-else>
@@ -1783,17 +1977,13 @@ onUnmounted(() => {
             Back
           </Button>
 
-          <label v-if="!isNarrowScreen" class="relative min-w-[220px] flex-1">
-            <Search
-              class="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground"
-            />
-            <input
-              v-model="searchQuery"
-              type="search"
-              class="h-9 w-full rounded-md border border-input bg-background pl-9 pr-3 text-sm outline-none focus:border-primary"
-              placeholder="Search transcript"
-            />
-          </label>
+          <TranscriptFindBar
+            v-if="!isNarrowScreen"
+            ref="findBarRef"
+            class="min-w-[220px]"
+            v-bind="findBarProps"
+            v-on="findBarListeners"
+          />
 
           <div
             class="ml-auto flex shrink-0 items-center gap-1 sm:ml-0 sm:gap-2"
@@ -1925,6 +2115,31 @@ onUnmounted(() => {
           </div>
         </template>
       </header>
+      <div
+        v-if="lastReplace && lastReplace.transcriptId === activeTranscriptId"
+        class="flex shrink-0 items-center gap-3 border-b border-border bg-secondary/60 px-4 py-2 text-sm sm:px-5"
+        role="status"
+      >
+        <span class="min-w-0 flex-1">{{ lastReplaceSummary }}</span>
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-7 gap-1.5 px-2.5 text-xs"
+          @click="handleUndoReplace"
+        >
+          <RotateCcw class="h-3.5 w-3.5" />
+          Undo
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          class="h-7 w-7"
+          @click="lastReplace = null"
+        >
+          <X class="h-3.5 w-3.5" />
+          <span class="sr-only">Dismiss</span>
+        </Button>
+      </div>
 
       <!-- Reprocess banner for live recordings -->
       <div
@@ -1981,7 +2196,7 @@ onUnmounted(() => {
               class="mx-auto w-full max-w-full px-4 pb-10 pt-8 sm:px-6 lg:max-w-5xl"
             >
               <div
-                v-for="seg in filteredSegments"
+                v-for="seg in transcriptSegments"
                 :key="seg.id"
                 :ref="(element) => setSegmentRowRef(seg.id, element)"
                 class="group -mx-3 min-w-0 border-b border-border/70 px-3 py-5 last:border-b-0"
@@ -1993,7 +2208,11 @@ onUnmounted(() => {
                         store.audioUrl ? 'cursor-pointer' : '',
                         isSegmentActive(seg)
                           ? 'rounded-md bg-primary/10 opacity-100'
-                          : 'opacity-80 hover:opacity-100',
+                          : isFindActive &&
+                              transcriptSegments.length &&
+                              !matchesBySegment.has(seg.id)
+                            ? 'opacity-40 hover:opacity-100'
+                            : 'opacity-80 hover:opacity-100',
                       ]
                 "
                 @click="
@@ -2127,6 +2346,29 @@ onUnmounted(() => {
                   <span class="sr-only">Deleted line: </span>{{ seg.text }}
                 </p>
                 <p
+                  v-else-if="matchesBySegment.has(seg.id)"
+                  class="max-w-full whitespace-pre-wrap break-words text-lg font-medium leading-8 text-foreground [overflow-wrap:anywhere] md:text-xl md:leading-9"
+                >
+                  <template
+                    v-for="(part, partIndex) in splitByRanges(
+                      seg.text,
+                      matchesBySegment.get(seg.id),
+                    )"
+                    :key="`${seg.id}-find-${partIndex}`"
+                  >
+                    <mark
+                      v-if="part.matchIndex !== null"
+                      class="rounded-sm px-px text-inherit"
+                      :class="
+                        part.matchIndex === currentMatchIndex
+                          ? 'bg-amber-400 text-amber-950 ring-2 ring-amber-400'
+                          : 'bg-amber-200/70 dark:bg-amber-500/30'
+                      "
+                      >{{ part.text }}</mark
+                    ><template v-else>{{ part.text }}</template>
+                  </template>
+                </p>
+                <p
                   v-else
                   class="max-w-full whitespace-normal break-words text-lg font-medium leading-8 text-foreground [overflow-wrap:anywhere] md:text-xl md:leading-9"
                 >
@@ -2149,12 +2391,6 @@ onUnmounted(() => {
                   </template>
                 </p>
               </div>
-              <p
-                v-if="!filteredSegments.length"
-                class="rounded-md border border-dashed border-border p-8 text-center text-sm text-muted-foreground"
-              >
-                No transcript matches.
-              </p>
             </div>
           </ScrollArea>
 

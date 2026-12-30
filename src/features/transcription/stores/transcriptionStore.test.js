@@ -245,4 +245,47 @@ describe("transcript line editing", () => {
     store.setFile(new File(["x"], "memo.mp3"));
     expect(store.hasManualEdits).toBe(false);
   });
+
+  it("replaces matches across lines and can undo exactly that", () => {
+    const store = useTranscriptionStore();
+    seed(store);
+
+    const result = store.replaceInSegments(
+      [
+        { segmentId: "a", start: 0, end: 4 },
+        { segmentId: "b", start: 0, end: 6 },
+      ],
+      "Hello",
+    );
+
+    expect(result.replacedCount).toBe(2);
+    expect(result.lineCount).toBe(2);
+    expect(store.segments.map((segment) => segment.text)).toEqual([
+      "Hello world",
+      "Hello line",
+    ]);
+    expect("words" in store.segments[0]).toBe(false);
+    expect(store.hasManualEdits).toBe(true);
+
+    // A later edit to one line is kept; only the untouched line is undone.
+    store.updateSegmentText("b", "edited after");
+    expect(store.restoreReplacedSegments(result.undo)).toBe(1);
+    expect(store.segments[0].text).toBe("helo world");
+    expect(store.segments[0].words).toHaveLength(2);
+    expect(store.segments[1].text).toBe("edited after");
+  });
+
+  it("skips a line a replacement would leave empty", () => {
+    const store = useTranscriptionStore();
+    seed(store);
+
+    const result = store.replaceInSegments(
+      [{ segmentId: "b", start: 0, end: 11 }],
+      "  ",
+    );
+
+    expect(result.replacedCount).toBe(0);
+    expect(store.segments[1].text).toBe("second line");
+    expect(store.hasManualEdits).toBe(false);
+  });
 });

@@ -1,4 +1,5 @@
 import { defineStore } from "pinia";
+import { replaceRanges } from "@/features/transcription/lib/transcriptFind.js";
 import {
   clampLargeGroupSpeakers,
   normalizeTranscriptionLanguage,
@@ -349,6 +350,70 @@ export const useTranscriptionStore = defineStore("transcription", {
       this.segments = segments;
       this.hasManualEdits = true;
       return true;
+    },
+
+    /**
+     * Replace matched ranges across lines. Changed lines lose their word
+     * timings, like a manual edit. A line the replacement would leave empty
+     * is left alone.
+     * @param {Array<{ segmentId: string, start: number, end: number }>} matches
+     * @param {string} replacement
+     * @returns {{
+     *   replacedCount: number,
+     *   lineCount: number,
+     *   undo: Array<{ before: TranscriptSegment, afterText: string }>,
+     * }}
+     */
+    replaceInSegments(matches, replacement) {
+      /** @type {Map<string, Array<{ start: number, end: number }>>} */
+      const rangesBySegment = new Map();
+      for (const { segmentId, start, end } of matches) {
+        const ranges = rangesBySegment.get(segmentId) ?? [];
+        ranges.push({ start, end });
+        rangesBySegment.set(segmentId, ranges);
+      }
+      let replacedCount = 0;
+      /** @type {Array<{ before: TranscriptSegment, afterText: string }>} */
+      const undo = [];
+      const segments = this.segments.map((segment) => {
+        const ranges = rangesBySegment.get(segment.id);
+        if (!ranges) return segment;
+        const afterText = replaceRanges(
+          `${segment.text ?? ""}`,
+          ranges,
+          replacement,
+        ).trim();
+        if (!afterText || afterText === `${segment.text ?? ""}`.trim())
+          return segment;
+        replacedCount += ranges.length;
+        undo.push({ before: segment, afterText });
+        const { words: _words, ...rest } = segment;
+        return { ...rest, text: afterText };
+      });
+      if (undo.length) {
+        this.segments = segments;
+        this.hasManualEdits = true;
+      }
+      return { replacedCount, lineCount: undo.length, undo };
+    },
+
+    /**
+     * Undo a `replaceInSegments`, restoring each line (with its word
+     * timings) unless it has been changed again since.
+     * @param {Array<{ before: TranscriptSegment, afterText: string }>} undo
+     * @returns {number} lines restored
+     */
+    restoreReplacedSegments(undo) {
+      const byId = new Map(undo.map((entry) => [entry.before.id, entry]));
+      let restored = 0;
+      const segments = this.segments.map((segment) => {
+        const entry = byId.get(segment.id);
+        if (!entry || segment.text !== entry.afterText) return segment;
+        restored += 1;
+        return entry.before;
+      });
+      if (restored) this.segments = segments;
+      return restored;
     },
 
     /**
