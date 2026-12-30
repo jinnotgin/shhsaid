@@ -41,6 +41,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { AdaptivePopover } from "@/components/ui/adaptive-popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   Tooltip,
   TooltipContent,
@@ -51,6 +52,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import ConfirmDestructiveButton from "@/components/ConfirmDestructiveButton.vue";
@@ -204,6 +206,12 @@ const activeAudioPartIndex = ref(0);
 const pendingLiveTranscriptId = ref(/** @type {string | null} */ (null));
 let prefetchedAudioPart = null;
 const isHydratingHistory = ref(false);
+/** A saved transcript is being read from the browser to open it. */
+const isOpeningTranscript = ref(false);
+/** The opened transcript's audio is still being read. */
+const isLoadingPlaybackAudio = ref(false);
+/** Bumped whenever the opened transcript changes, so a late audio read is dropped. */
+let playbackAudioToken = 0;
 const prefetchPromise = ref(/** @type {Promise<void> | null} */ (null));
 const isAwaitingPrefetch = ref(false);
 let transcriptionStartToken = 0;
@@ -427,6 +435,13 @@ const showTranscriptResult = computed(
     !store.isProcessing &&
     !store.isListening,
 );
+// Covers reading a saved transcript, so opening one never shows an empty page.
+const showTranscriptSkeleton = computed(
+  () =>
+    isOpeningTranscript.value &&
+    transcriptionRouteState.value.surface === "detail",
+);
+const TRANSCRIPT_SKELETON_ROWS = [1, 2, 3, 4, 5, 6];
 const speakerIds = computed(() => store.speakerList);
 const fileDurationLabel = computed(() =>
   formatDuration(store.fileDuration || 0),
@@ -693,6 +708,8 @@ function resetWorkingTranscriptState() {
   activeTranscriptId.value = null;
   activeAudioManifest.value = null;
   activeAudioPartIndex.value = 0;
+  playbackAudioToken += 1;
+  isLoadingPlaybackAudio.value = false;
   pendingLiveTranscriptId.value = null;
   disposePrefetchedAudioPart();
   if (persistHistoryTimeoutId !== null) {
@@ -845,6 +862,8 @@ async function hydrateFromRecord(record) {
   isHydratingHistory.value = true;
   try {
     store.clearFile();
+    playbackAudioToken += 1;
+    isLoadingPlaybackAudio.value = false;
     activeTranscriptId.value = record.id;
     activeTranscriptLanguage.value = normalizeTranscriptionLanguage(
       record.language,
@@ -854,29 +873,6 @@ async function hydrateFromRecord(record) {
     isReprocessBannerDismissed.value = false;
     activeAudioManifest.value = record.audioManifest ?? null;
     activeAudioPartIndex.value = 0;
-    let playbackBlob = null;
-    if (record.audioManifest) {
-      try {
-        playbackBlob = await transcriptionAudioAssets.getPartBlob(
-          record.id,
-          record.audioManifest.parts[0],
-        );
-      } catch (error) {
-        console.warn("[transcription] Saved audio is incomplete:", error);
-        playbackBlob = null;
-      }
-    }
-    const hasPlaybackAudio =
-      playbackBlob instanceof Blob && playbackBlob.size > 0;
-    store.file = hasPlaybackAudio
-      ? new File(
-          [playbackBlob],
-          record.audioFileName || record.fileName || "transcript-audio",
-          {
-            type: record.audioMimeType || playbackBlob.type || "audio/mpeg",
-          },
-        )
-      : null;
     store.fileName = record.fileName;
     store.fileSize = record.fileSize;
     store.fileDuration = record.fileDuration;
@@ -887,16 +883,51 @@ async function hydrateFromRecord(record) {
     store.hasManualEdits = Boolean(record.hasManualEdits);
     store.waveformSamples = record.waveformSamples ?? [];
     store.processPhase = "complete";
-    store.audioUrl = hasPlaybackAudio
-      ? URL.createObjectURL(playbackBlob)
-      : null;
-    if (record.audioManifest?.parts?.[1]) void prefetchAudioPart(1);
     isLiveRecordingResult.value = isLiveTranscript(record);
     hasReprocessedLiveRecording.value = Boolean(
       record.hasReprocessedLiveRecording,
     );
   } finally {
     isHydratingHistory.value = false;
+  }
+}
+
+/**
+ * Attach a saved record's audio after its text is on screen: joining the
+ * stored fragments of a long recording takes a moment, and the transcript
+ * shouldn't wait for it.
+ * @param {import('@/features/transcription/lib/transcriptionDb').TranscriptHistoryEntry} record
+ */
+async function loadRecordPlaybackAudio(record) {
+  const manifest = record.audioManifest;
+  if (!manifest) return;
+  // Compare by token, not object identity: the manifest in the ref is a
+  // reactive proxy and never === the raw record's.
+  const token = ++playbackAudioToken;
+  const isCurrent = () =>
+    token === playbackAudioToken && activeTranscriptId.value === record.id;
+  isLoadingPlaybackAudio.value = true;
+  try {
+    let playbackBlob = null;
+    try {
+      playbackBlob = await transcriptionAudioAssets.getPartBlob(
+        record.id,
+        manifest.parts[0],
+      );
+    } catch (error) {
+      console.warn("[transcription] Saved audio is incomplete:", error);
+    }
+    if (!isCurrent() || store.audioUrl) return;
+    if (!(playbackBlob instanceof Blob) || playbackBlob.size === 0) return;
+    store.file = new File(
+      [playbackBlob],
+      record.audioFileName || record.fileName || "transcript-audio",
+      { type: record.audioMimeType || playbackBlob.type || "audio/mpeg" },
+    );
+    store.audioUrl = URL.createObjectURL(playbackBlob);
+    if (manifest.parts?.[1]) void prefetchAudioPart(1);
+  } finally {
+    if (isCurrent()) isLoadingPlaybackAudio.value = false;
   }
 }
 
@@ -940,6 +971,7 @@ async function handleDeleteAllRecords() {
 async function syncTranscriptionRoute() {
   const syncToken = ++routeSyncToken;
   const routeState = transcriptionRouteState.value;
+  isOpeningTranscript.value = false;
 
   if (routeState.surface === "invalid-detail") {
     toast?.({
@@ -972,10 +1004,13 @@ async function syncTranscriptionRoute() {
   }
 
   let record = null;
+  isOpeningTranscript.value = true;
   try {
     record = await transcriptionHistory.loadTranscript(routeState.transcriptId);
   } catch (error) {
     console.error("[transcription] Failed to open routed transcript:", error);
+  } finally {
+    if (syncToken === routeSyncToken) isOpeningTranscript.value = false;
   }
   if (syncToken !== routeSyncToken) return;
 
@@ -993,6 +1028,7 @@ async function syncTranscriptionRoute() {
   }
 
   await hydrateFromRecord(record);
+  void loadRecordPlaybackAudio(record);
   activeTranscriptId.value = record.id;
   searchQuery.value = "";
   isTranscriptSearchOpen.value = false;
@@ -1187,12 +1223,26 @@ const showReprocessBanner = computed(
     !isNarrowScreen.value &&
     !isReprocessBannerDismissed.value,
 );
-const showReprocessToolbarButton = computed(
+/** The toolbar's reprocess popover, opened from a button or the "More" menu. */
+const showReprocessInToolbar = computed(
   // Replace mode needs the toolbar's room.
   () =>
     showReprocessOffer.value &&
     !showReprocessBanner.value &&
     !isReplaceOpen.value,
+);
+// Reprocess is prominent only where it pays off most: a live recording's
+// first pass (the banner, then this button once the banner is dismissed).
+// Everything else keeps it in the "More" menu, as do phones.
+const showReprocessButton = computed(
+  () =>
+    showReprocessInToolbar.value &&
+    !isNarrowScreen.value &&
+    isLiveRecordingResult.value &&
+    !hasReprocessedLiveRecording.value,
+);
+const showReprocessMenuItem = computed(
+  () => showReprocessInToolbar.value && !showReprocessButton.value,
 );
 
 /** @param {boolean} open */
@@ -1201,7 +1251,7 @@ function setReprocessOptionsOpen(open) {
   else isReprocessOptionsOpen.value = false;
 }
 
-// On phones, Reprocess lives in the "More" menu. Open its popover only after
+// Reprocess usually lives in the "More" menu. Open its popover only after
 // the menu has closed, or the menu's focus return would dismiss it.
 let shouldReprocessAfterMoreMenu = false;
 function handleReprocessFromMoreMenu() {
@@ -1999,7 +2049,7 @@ onUnmounted(() => {
               <span class="sr-only">Search transcript</span>
             </Button>
             <ReprocessOptionsPopover
-              v-if="showReprocessToolbarButton"
+              v-if="showReprocessInToolbar"
               v-bind="reprocessOptions"
               :open="isReprocessOptionsOpen"
               :has-manual-edits="store.hasManualEdits"
@@ -2016,15 +2066,8 @@ onUnmounted(() => {
               @reprocess="handleReprocess"
             >
               <template #trigger>
-                <!-- Phones open this from the "More" menu, so the popover
-                     only needs an anchor at the toolbar's right edge. -->
-                <span
-                  v-if="isNarrowScreen"
-                  aria-hidden="true"
-                  class="pointer-events-none absolute bottom-0 right-3 h-0 w-0"
-                />
                 <Button
-                  v-else
+                  v-if="showReprocessButton"
                   variant="outline"
                   size="sm"
                   class="h-9 px-3 text-sm"
@@ -2032,6 +2075,13 @@ onUnmounted(() => {
                   <RefreshCw class="mr-1.5 h-3.5 w-3.5" />
                   Reprocess
                 </Button>
+                <!-- Opened from the "More" menu, so the popover only needs
+                     an anchor at the toolbar's right edge. -->
+                <span
+                  v-else
+                  aria-hidden="true"
+                  class="pointer-events-none absolute bottom-0 right-3 h-0 w-0"
+                />
               </template>
             </ReprocessOptionsPopover>
             <Tooltip>
@@ -2075,7 +2125,9 @@ onUnmounted(() => {
                 <Button variant="ghost" size="icon" class="h-9 w-9">
                   <MoreHorizontal class="h-4 w-4" />
                   <span class="sr-only">{{
-                    isNarrowScreen ? "More actions" : "More export options"
+                    isNarrowScreen || showReprocessMenuItem
+                      ? "More actions"
+                      : "More export options"
                   }}</span>
                 </Button>
               </DropdownMenuTrigger>
@@ -2084,13 +2136,6 @@ onUnmounted(() => {
                 @close-auto-focus="handleMoreMenuCloseAutoFocus"
               >
                 <template v-if="isNarrowScreen">
-                  <DropdownMenuItem
-                    v-if="showReprocessToolbarButton"
-                    @select="handleReprocessFromMoreMenu"
-                  >
-                    <RefreshCw class="mr-2 h-4 w-4" />
-                    Reprocess…
-                  </DropdownMenuItem>
                   <DropdownMenuItem
                     @click="transcriptionExport.exportTranscript('txt')"
                   >
@@ -2110,6 +2155,13 @@ onUnmounted(() => {
                   <Download class="mr-2 h-4 w-4" />
                   Export as subtitle
                 </DropdownMenuItem>
+                <template v-if="showReprocessMenuItem">
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem @select="handleReprocessFromMoreMenu">
+                    <RefreshCw class="mr-2 h-4 w-4" />
+                    Reprocess
+                  </DropdownMenuItem>
+                </template>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -2158,6 +2210,7 @@ onUnmounted(() => {
         <ReprocessOptionsPopover
           v-bind="reprocessOptions"
           :open="isReprocessOptionsOpen"
+          :has-manual-edits="store.hasManualEdits"
           @update:open="setReprocessOptionsOpen"
           @update:language="
             reprocessOptions.language = normalizeTranscriptionLanguage($event)
@@ -2395,7 +2448,22 @@ onUnmounted(() => {
           </ScrollArea>
 
           <div
-            v-if="store.audioUrl"
+            v-if="!store.audioUrl && isLoadingPlaybackAudio"
+            class="max-w-full shrink-0 border-t border-border bg-card/95 px-4 pb-4 pt-3 sm:px-5"
+            role="status"
+          >
+            <span class="sr-only">Loading audio</span>
+            <div class="mb-3 flex h-7 items-center">
+              <Skeleton class="h-3 w-48" />
+            </div>
+            <div class="flex items-center gap-3">
+              <Skeleton class="h-11 w-11 shrink-0 rounded-full" />
+              <Skeleton class="h-12 flex-1" />
+              <Skeleton class="h-3 w-20 shrink-0" />
+            </div>
+          </div>
+          <div
+            v-else-if="store.audioUrl"
             class="max-w-full shrink-0 overflow-hidden border-t border-border bg-card/95 px-4 pb-4 pt-3 shadow-[0_-8px_24px_rgba(15,23,42,0.05)] backdrop-blur sm:px-5"
           >
             <span
@@ -2630,6 +2698,39 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Opening a saved transcript: placeholder in the result layout -->
+    <div
+      v-else-if="showTranscriptSkeleton"
+      class="flex min-h-0 w-full max-w-full flex-1 flex-col overflow-hidden bg-muted"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="sr-only">Loading transcript</span>
+      <header
+        class="flex min-h-14 shrink-0 items-center gap-3 border-b border-border bg-card px-3 py-2.5 sm:min-h-16 sm:px-5 sm:py-3"
+      >
+        <Skeleton class="h-9 w-24" />
+        <Skeleton class="h-5 w-40 sm:w-56" />
+        <div class="ml-auto flex gap-2">
+          <Skeleton class="h-9 w-9" />
+          <Skeleton class="h-9 w-20" />
+        </div>
+      </header>
+      <main class="flex min-h-0 flex-1 flex-col overflow-hidden bg-card">
+        <div class="mx-auto w-full max-w-full px-4 pt-8 sm:px-6 lg:max-w-5xl">
+          <div
+            v-for="row in TRANSCRIPT_SKELETON_ROWS"
+            :key="row"
+            class="-mx-3 border-b border-border/70 px-3 py-5 last:border-b-0"
+          >
+            <Skeleton class="mb-3 h-3 w-24" />
+            <Skeleton class="mb-2 h-4 w-full" />
+            <Skeleton class="h-4" :class="row % 2 ? 'w-3/5' : 'w-4/5'" />
+          </div>
+        </div>
+      </main>
     </div>
 
     <!-- Active live session: full-height layout matching transcript result -->
