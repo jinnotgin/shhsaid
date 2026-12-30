@@ -39,19 +39,22 @@ const emit = defineEmits(["update:open", "update:executionEnv", "clearCache"]);
 <template>
   <Popover :open="open" @update:open="emit('update:open', $event)">
     <PopoverTrigger asChild>
-      <Button
-        variant="ghost"
-        size="icon"
-        class="text-muted-foreground hover:text-foreground"
-        :class="
-          outlined
-            ? 'h-9 w-9 border border-border hover:border-foreground/30 hover:bg-transparent'
-            : 'h-9 w-9 sm:h-8 sm:w-8'
-        "
-        aria-label="Settings"
-      >
-        <Settings class="h-4 w-4" />
-      </Button>
+      <!-- A caller can open the panel from its own control instead. -->
+      <slot name="trigger">
+        <Button
+          variant="ghost"
+          size="icon"
+          class="text-muted-foreground hover:text-foreground"
+          :class="
+            outlined
+              ? 'h-9 w-9 border border-border hover:border-foreground/30 hover:bg-transparent'
+              : 'h-9 w-9 sm:h-8 sm:w-8'
+          "
+          aria-label="Settings"
+        >
+          <Settings class="h-4 w-4" />
+        </Button>
+      </slot>
     </PopoverTrigger>
     <PopoverContent
       align="end"

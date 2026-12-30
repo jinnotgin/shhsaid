@@ -44,7 +44,7 @@ function stepCount(delta) {
 
 <template>
   <div
-    :class="{ 'rounded-md border border-border bg-card px-3 py-3': !compact }"
+    :class="{ 'rounded-md border border-border bg-card px-4 py-3.5': !compact }"
   >
     <div
       class="flex items-center justify-between gap-3"

@@ -352,6 +352,13 @@ const showDropZone = computed(
       store.processPhase !== "error" &&
       !store.isListening),
 );
+// While setting up a run, the advisory sits with the controls it is about.
+const showInlineAdvisory = computed(
+  () =>
+    shouldShowRuntimeAdvisory.value &&
+    showDropZone.value &&
+    !isBrowsingHistory.value,
+);
 const prefetchModelProgress = computed(() => {
   const parakeetProgress = Math.min(
     100,
@@ -2360,7 +2367,7 @@ onUnmounted(() => {
                   class="mb-2 flex items-center gap-3 font-mono text-[11px] font-semibold uppercase tracking-[0.1em]"
                 >
                   <span class="text-muted-foreground">{{
-                    formatDuration(seg.start)
+                    formatDuration(seg.start) || "0:00"
                   }}</span>
                   <span
                     v-if="store.enableDiarization && seg.deleted"
@@ -2862,7 +2869,7 @@ onUnmounted(() => {
                   class="mb-2 flex items-center gap-3 font-mono text-[11px] font-semibold uppercase tracking-[0.1em]"
                 >
                   <span class="text-muted-foreground">{{
-                    formatDuration(seg.start)
+                    formatDuration(seg.start) || "0:00"
                   }}</span>
                 </div>
                 <p
@@ -3054,7 +3061,7 @@ onUnmounted(() => {
              pages and follows the content on long ones. -->
         <div class="flex min-h-[calc(100svh-2.5rem)] flex-col">
           <BrowserAdvisoryBanner
-            v-if="shouldShowRuntimeAdvisory"
+            v-if="shouldShowRuntimeAdvisory && !showInlineAdvisory"
             :variant="advisoryVariant"
           />
 
@@ -3107,22 +3114,7 @@ onUnmounted(() => {
 
               <!-- Headline -->
               <div v-else class="mb-4">
-                <div class="flex items-start justify-between gap-3">
-                  <h1 class="text-2xl font-semibold">
-                    What's said stays here.
-                  </h1>
-                  <!-- The gear is taller than the headline; keep it from
-                       pushing the subtitle down. -->
-                  <div class="-mb-1 shrink-0">
-                    <OnDeviceInfoPanel
-                      v-model:open="isOnDeviceInfoOpen"
-                      v-bind="onDeviceInfoProps"
-                      outlined
-                      @update:execution-env="store.setExecutionEnv($event)"
-                      @clear-cache="handleClearCache"
-                    />
-                  </div>
-                </div>
+                <h1 class="text-2xl font-semibold">What's said stays here.</h1>
                 <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <p class="text-sm text-muted-foreground">
                     Private transcription for voice memos, meetings and videos.
@@ -3151,6 +3143,14 @@ onUnmounted(() => {
                   </AdaptivePopover>
                 </div>
               </div>
+
+              <BrowserAdvisoryBanner
+                v-if="showInlineAdvisory"
+                inline
+                :live="store.liveMode"
+                :variant="advisoryVariant"
+                :class="store.liveMode || store.file ? '-mt-3 mb-5' : 'mb-4'"
+              />
 
               <!-- File upload mode (default path) -->
               <template v-if="!store.liveMode">
@@ -3228,15 +3228,23 @@ onUnmounted(() => {
                         ></span
                       >
                     </button>
-                    <!-- The full privacy story lives in the settings panel. -->
-                    <button
-                      type="button"
-                      class="flex items-center justify-center gap-1.5 self-center rounded-sm py-1 text-xs text-muted-foreground underline decoration-dotted decoration-muted-foreground/50 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      @click="isOnDeviceInfoOpen = true"
+                    <!-- This line opens the settings behind it. -->
+                    <OnDeviceInfoPanel
+                      v-model:open="isOnDeviceInfoOpen"
+                      v-bind="onDeviceInfoProps"
+                      @update:execution-env="store.setExecutionEnv($event)"
+                      @clear-cache="handleClearCache"
                     >
-                      <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
-                      Nothing leaves this device
-                    </button>
+                      <template #trigger>
+                        <button
+                          type="button"
+                          class="flex items-center justify-center gap-1.5 self-center rounded-sm py-1 text-xs text-muted-foreground underline decoration-dotted decoration-muted-foreground/50 underline-offset-4 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
+                          Nothing leaves this device
+                        </button>
+                      </template></OnDeviceInfoPanel
+                    >
                   </div>
 
                   <!-- Recent transcripts -->
